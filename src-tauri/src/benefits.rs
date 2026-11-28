@@ -6,13 +6,13 @@ use crate::audit;
 use crate::claim;
 use crate::client::{client_app_version, http};
 use crate::crypto::decrypt_value;
-use crate::formats::{read_json, write_json};
-use crate::identity::{api_device_mid, cred_for_key, get_jwt_token};
+use crate::formats::{read_json, write_json, FIELD_TOKEN};
+use crate::identity::{api_device_mid, cred_for_key, find_profile_dir_for_live, get_jwt_token};
 use crate::platform;
 use crate::profiles::{all_profile_keys, known_profile_key_map};
 use crate::quota::{persist_quota_cache, QUOTA_CACHE};
 use crate::util::{
-    app_data_dir, audit_log, benefits_file, denied, is_opaque_key, opaque_key, safe_key,
+    app_data_dir, audit_log, benefits_file, cred_path, denied, is_opaque_key, opaque_key, safe_key,
 };
 
 // 官方 preview 响应 → 福利条目（纯函数，可单测）
@@ -324,9 +324,45 @@ pub(crate) fn check_benefits(key: String) -> serde_json::Value {
            "error": r.get("error").cloned().unwrap_or(Value::Null), "key": key})
 }
 
+/// 检测账号全集：账号库 + 未入库的当前登录（v1.12.2）。
+/// 当前登录若尚未保存（token 指纹不命中任何存档），伪卡片会永远显示「未检测」——
+/// 把 `__current__` 一并纳入检测；已入库时按其存档 key 检测，不重复。
+pub(crate) fn benefit_check_keys() -> Vec<String> {
+    let mut keys = all_profile_keys();
+    let live = read_json(&cred_path()).ok();
+    let has_token = live
+        .as_ref()
+        .and_then(|c| c.get(FIELD_TOKEN))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let in_library = has_token
+        && live
+            .as_ref()
+            .is_some_and(|c| find_profile_dir_for_live(c).is_some());
+    if include_current_in_checks(
+        !keys.iter().any(|k| k == "__current__"),
+        has_token,
+        in_library,
+    ) {
+        keys.push("__current__".to_string());
+    }
+    keys
+}
+
+/// 是否把未入库的当前登录纳入检测（纯函数，可单测）：
+/// 仅当 keys 里没有 `__current__`、live 带有效 token、且 live 不命中任何存档时补入。
+fn include_current_in_checks(
+    no_current_key: bool,
+    live_has_token: bool,
+    live_in_library: bool,
+) -> bool {
+    no_current_key && live_has_token && !live_in_library
+}
+
 #[tauri::command(async)]
 pub(crate) fn check_all_benefits() -> serde_json::Value {
-    let keys = all_profile_keys();
+    let keys = benefit_check_keys();
     let st = check_benefits_many(&keys);
     // 全部真实失败不推进 last_check：下一轮自动检测应立即重试，而不是等一个完整周期。
     // hold 中的账号不算失败：全员 hold 时按正常周期走（期满自动恢复，无需立即空转）。
@@ -778,6 +814,17 @@ pub(crate) static LAST_CHECK: Mutex<Option<i64>> = Mutex::new(None);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn include_current_only_when_unsaved_and_logged_in() {
+        // 未入库的当前登录要参与检测（伪卡片否则永远「未检测」）
+        assert!(include_current_in_checks(true, true, false));
+        // 已入库（指纹命中存档）→ 不重复检测
+        assert!(!include_current_in_checks(true, true, true));
+        // 未登录 / 库里已含 __current__ → 不补
+        assert!(!include_current_in_checks(true, false, false));
+        assert!(!include_current_in_checks(false, true, false));
+    }
 
     #[test]
     fn parse_preview_plans_extracts_benefits() {
