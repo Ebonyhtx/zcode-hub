@@ -10,6 +10,7 @@
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,10 @@ impl ClaimApi {
 const SCREEN_RESOLUTION_FALLBACK: &str = "2560x1440";
 const CAPTCHA_TIMEOUT_SECS: u64 = 150;
 const MAX_HTTP_BYTES: usize = 64 * 1024;
+
+/// touch 请求序号：4.0.0 客户端按会话从 0 递增（`searchParams.set("seq", String(hPe++))`），
+/// Hub 按进程生命周期递增对齐同一行为。
+static TOUCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 上报事件所需的环境信息（注入以便测试；真实值由 platform 提供）
 #[derive(Debug, Clone)]
@@ -156,10 +161,24 @@ pub fn report_activation_events(
     Ok(())
 }
 
-/// 解析 marketing/touch 响应（纯函数）：提取 deliveries 中 banner 的 claim_zcode_plan 动作。
+/// 响应业务码读取（纯函数）：4.0.0 客户端同时接受数字与纯数字字符串
+/// （`typeof o=="string"&&/^\d+$/.test(o)?Number(o):-1`），服务端两种形态都可能出现；
+/// 缺失/非数字 → None（调用方按 -1 兜底）。
+fn read_response_code(j: &Value) -> Option<i64> {
+    match j.get("code") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// 解析 marketing/touch 响应（纯函数）：提取 deliveries 中的 claim_zcode_plan 动作。
+/// 4.0.0 客户端的投放是 banner/popup 两形态的 discriminated union（resource_position 区分），
+/// 两者的 buttons 都可能携带领取动作；plan 详情（名称/权益）只在 banner.background.args 里，
+/// popup 投放没有详情（名称回退 plan_id，权益由 preview 合并补齐）。
 /// 输出与 preview plans 同构：{plan_id, name, entitlements[]}，便于统一渲染。
 pub fn marketing_claim_plans_from(j: &Value) -> Result<Vec<Value>, String> {
-    let code = j.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+    let code = read_response_code(j).unwrap_or(-1);
     if code != 0 {
         let msg = j
             .get("msg")
@@ -177,23 +196,24 @@ pub fn marketing_claim_plans_from(j: &Value) -> Result<Vec<Value>, String> {
         .cloned()
         .unwrap_or_default()
     {
-        let claim_plan_id = d
-            .pointer("/banner/buttons")
-            .and_then(|b| b.as_array())
-            .and_then(|arr| {
-                arr.iter().find_map(|btn| {
-                    if btn.pointer("/action/type").and_then(|t| t.as_str())
-                        == Some("claim_zcode_plan")
-                    {
-                        btn.pointer("/action/args/plan_id")
-                            .and_then(|p| p.as_str())
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    }
+        let claim_plan_id = ["banner", "popup"].iter().find_map(|kind| {
+            d.pointer(&format!("/{}/buttons", kind))
+                .and_then(|b| b.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|btn| {
+                        if btn.pointer("/action/type").and_then(|t| t.as_str())
+                            == Some("claim_zcode_plan")
+                        {
+                            btn.pointer("/action/args/plan_id")
+                                .and_then(|p| p.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        }
+                    })
                 })
-            });
+        });
         let Some(pid) = claim_plan_id else { continue };
         if !seen.insert(pid.clone()) {
             continue;
@@ -233,6 +253,7 @@ impl std::fmt::Display for MarketingErr {
 
 /// GET marketing/touch（账号自己的 token + deviceMid），提取可领活动。
 /// 429（HTTP 状态行或 body code 429/3002）时读取 Retry-After 喂给账号级限流 hold。
+/// 4.0.0 客户端只带 `seq` 递增参数（语言走 X-Client-Language 头），不再有 locale 查询参数。
 pub fn marketing_claim_plans(
     client: &reqwest::blocking::Client,
     api: &ClaimApi,
@@ -242,7 +263,7 @@ pub fn marketing_claim_plans(
 ) -> Result<Vec<Value>, MarketingErr> {
     let resp = client
         .get(api.url(MARKETING_TOUCH_PATH))
-        .query(&[("locale", "zh-CN"), ("seq", "0")])
+        .query(&[("seq", TOUCH_SEQ.fetch_add(1, Ordering::Relaxed).to_string())])
         .header("Authorization", format!("Bearer {}", token))
         .header("X-Device-Mid", mid)
         .header("User-Agent", format!("ZCode/{}", app_version))
@@ -282,11 +303,8 @@ pub fn marketing_claim_plans(
         transient: is_429 || (500..=599).contains(&status),
         rate_wait_ms: retry_after_ms,
     })?;
-    // body code 兜底：服务端可能用 HTTP 200 + 业务码表达限流
-    let body_rate = matches!(
-        j.get("code").and_then(|c| c.as_i64()),
-        Some(429) | Some(3002)
-    );
+    // body code 兜底：服务端可能用 HTTP 200 + 业务码表达限流（code 可能是数字字符串）
+    let body_rate = matches!(read_response_code(&j), Some(429) | Some(3002));
     let rate_limited = is_429 || body_rate;
     marketing_claim_plans_from(&j).map_err(|msg| MarketingErr {
         msg,
@@ -309,7 +327,7 @@ pub struct PreviewErr {
 /// - 缺 data / data 非对象 → **视为「当前无可领项」返回空列表**：这是服务端"没有东西可领"的
 ///   常态返回，客户端同样只是不渲染 banner；不应显示红色「检测失败」制造误解。
 pub fn parse_preview_response(j: &Value) -> Result<Vec<Value>, PreviewErr> {
-    let code = j.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+    let code = read_response_code(j).unwrap_or(-1);
     if code != 0 {
         let msg = j
             .get("msg")
@@ -487,12 +505,17 @@ pub fn parse_retry_after_ms(raw: Option<&str>, now_unix: i64) -> Option<u64> {
 }
 
 fn claim_err_from_response(j: &Value, retry_after_ms: Option<u64>) -> ClaimErr {
-    let code = j.get("code").and_then(|c| c.as_i64());
-    let msg = j
-        .get("msg")
-        .and_then(|m| m.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let code = read_response_code(j);
+    // 4.0.0 客户端的失败文案只读 data.message（msg 仅通用文案）；data.message 优先，
+    // 缺失时回退 msg（比客户端更宽容：任何非空文案都比「领取失败」强）
+    let msg = ["/data/message", "/msg"]
+        .iter()
+        .find_map(|p| {
+            j.pointer(p)
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("领取失败")
         .to_string();
     let kind = classify_claim(code, &msg);
@@ -582,7 +605,7 @@ pub fn submit_claim(
             });
         }
     };
-    if j.get("code").and_then(|c| c.as_i64()) == Some(0) {
+    if read_response_code(&j) == Some(0) {
         return Ok(j.get("data").cloned().unwrap_or(Value::Null));
     }
     Err(claim_err_from_response(&j, retry_after_ms))
@@ -1075,6 +1098,131 @@ mod tests {
     }
 
     #[test]
+    fn marketing_claim_plans_extracts_popup_and_dedupes() {
+        // 4.0.0 投放是 banner/popup 双形态 union：popup 的按钮同样可能携带领取动作
+        let j = json!({"code": 0, "data": {"deliveries": [
+            {"campaign_id": "c1", "resource_position": "popup", "popup": {"buttons": [
+                {"action": {"type": "claim_zcode_plan", "args": {"plan_id": "popup-plan"}}}
+            ]}},
+            {"campaign_id": "c2", "resource_position": "banner", "banner": {"buttons": [
+                {"action": {"type": "claim_zcode_plan", "args": {"plan_id": "popup-plan"}}},
+                {"action": {"type": "close"}}
+            ], "background": {"args": {"zcode_plan": {"plan_id": "popup-plan", "name": "Banner Detail"}}}}}
+        ]}});
+        let plans = marketing_claim_plans_from(&j).unwrap();
+        // 同一 plan_id 去重，先到先得（popup 在前）
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["plan_id"], json!("popup-plan"));
+        // popup 没有背景详情 → 名称回退 plan_id
+        assert_eq!(plans[0]["name"], json!("popup-plan"));
+        // 纯 banner 详情投放仍照常提取
+        let banner_only = json!({"code": 0, "data": {"deliveries": [
+            {"campaign_id": "c3", "resource_position": "banner", "banner": {"buttons": [
+                {"action": {"type": "claim_zcode_plan", "args": {"plan_id": "b1"}}}
+            ], "background": {"args": {"zcode_plan": {"name": "Banner Name", "entitlements": [
+                {"show_name": "GLM-X", "grant_units": 7}]}}}}}
+        ]}});
+        let plans = marketing_claim_plans_from(&banner_only).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["name"], json!("Banner Name"));
+    }
+
+    #[test]
+    fn response_code_accepts_numeric_strings() {
+        // 4.0.0 客户端对 code 的解析同时接受数字与纯数字字符串（服务端两种形态都可能出现）
+        assert_eq!(read_response_code(&json!({"code": 3007})), Some(3007));
+        assert_eq!(read_response_code(&json!({"code": "3007"})), Some(3007));
+        assert_eq!(read_response_code(&json!({"code": " 0 "})), Some(0));
+        assert_eq!(read_response_code(&json!({"code": "x"})), None);
+        assert_eq!(read_response_code(&json!({})), None);
+        // marketing：code 为字符串 "0" 也走成功解析
+        assert!(
+            marketing_claim_plans_from(&json!({"code": "0", "data": {"deliveries": []}})).is_ok()
+        );
+        // preview：字符串 429/5xx 仍按暂时性分类
+        let e = parse_preview_response(&json!({"code": "429", "msg": "rate"})).unwrap_err();
+        assert!(e.transient);
+        let e5 = parse_preview_response(&json!({"code": "503"})).unwrap_err();
+        assert!(e5.transient);
+        let e401 =
+            parse_preview_response(&json!({"code": "40001", "msg": "bad token"})).unwrap_err();
+        assert!(!e401.transient);
+    }
+
+    #[test]
+    fn claim_failure_message_prefers_data_message() {
+        // 4.0.0 失败分支只读 data.message：验证码语义必须能在新位置被识别
+        let e = claim_err_from_response(
+            &json!({"code": "3007", "msg": "请求失败", "data": {"message": "captcha verification required"}}),
+            None,
+        );
+        assert_eq!(e.kind, ClaimErrKind::Captcha);
+        assert_eq!(e.msg, "captcha verification required");
+        // data.message 缺失 → 回退 msg
+        let e2 = claim_err_from_response(&json!({"code": 1003, "msg": "已领取"}), None);
+        assert_eq!(e2.kind, ClaimErrKind::AlreadyClaimed);
+        assert_eq!(e2.msg, "已领取");
+        // 都缺失 → 通用兜底
+        let e_none = claim_err_from_response(&json!({"code": 1}), None);
+        assert_eq!(e_none.msg, "领取失败");
+        // 字符串 code 3002 → 限流 + Retry-After 透传
+        let e3 = claim_err_from_response(
+            &json!({"code": "3002", "data": {"message": "rate"}}),
+            Some(60_000),
+        );
+        assert_eq!(e3.kind, ClaimErrKind::RateLimited);
+        assert_eq!(e3.rate_wait_ms, Some(60_000));
+    }
+
+    #[test]
+    fn touch_request_matches_client_4_0_shape() {
+        // 4.0.0 客户端只带递增的 seq 查询参数（无 locale）；语言在 X-Client-Language 头里
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req =
+                            read_http_request(&mut stream, MAX_HTTP_BYTES).unwrap_or_default();
+                        let reqline = req.lines().next().unwrap_or("").to_string();
+                        let body = json!({"code": 0, "data": {"deliveries": []}}).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = tx.send(reqline);
+                        break;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let api = ClaimApi::new(format!("http://127.0.0.1:{}", port));
+        let plans = marketing_claim_plans(
+            &reqwest::blocking::Client::new(),
+            &api,
+            "tok",
+            "mid",
+            "4.0.0",
+        )
+        .expect("touch ok");
+        server.join().expect("mock server join");
+        assert!(plans.is_empty());
+        let reqline = rx.recv().expect("captured request line");
+        assert!(reqline.contains("seq="), "touch 请求应带 seq: {reqline}");
+        assert!(
+            !reqline.contains("locale="),
+            "4.0.0 不再有 locale 参数: {reqline}"
+        );
+    }
+
+    #[test]
     fn preview_classification_is_practical() {
         // 缺 data / data 非对象 = 当前无可领项（服务端常态返回），必须是成功+空列表，而不是红字告警
         assert_eq!(
@@ -1387,7 +1535,8 @@ mod tests {
                                     "entitlements": [{"show_name": "GLM-Demo", "grant_units": 42}]}}}
                             }}]}}).to_string()
                         } else if path.ends_with(BILLING_CLAIM_PATH) {
-                            json!({"code": 0, "data": {"plan": {"name": "Demo Plan",
+                            // 4.0.0 服务端可能用字符串形态的业务码：成功路径用 "0" 验证端到端解析
+                            json!({"code": "0", "data": {"plan": {"name": "Demo Plan",
                                 "entitlements": [{"effective_at": 123}]}}})
                             .to_string()
                         } else if path.ends_with(CLIENT_CONFIGS_PATH) {

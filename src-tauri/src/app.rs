@@ -12,7 +12,6 @@ use crate::identity::{
     account_label, cred_fingerprint, jwt_expired, profile_label, show_as_stale, ProfileInfo,
 };
 use crate::platform;
-use crate::profiles::all_profile_keys;
 use crate::quota::{load_quota_cache_once, quota_alerts, QUOTA_CACHE};
 use crate::settings::{load_settings, save_settings, ui_lang, SETTINGS};
 use crate::system::autostart_enabled;
@@ -404,7 +403,7 @@ pub(crate) fn notification_payload(
 }
 
 pub(crate) fn check_all_and_notify(app: &tauri::AppHandle, force_notify: bool) -> (u64, u64) {
-    let keys = all_profile_keys();
+    let keys = crate::benefits::benefit_check_keys();
     let st = check_benefits_many(&keys);
     if st.okn > 0 {
         *LAST_CHECK.lock().unwrap() = Some(chrono::Utc::now().timestamp());
