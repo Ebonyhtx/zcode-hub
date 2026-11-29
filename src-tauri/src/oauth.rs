@@ -10,8 +10,9 @@ use crate::util::audit_log;
 
 pub(crate) static OAUTH_STATE: Mutex<Option<Value>> = Mutex::new(None);
 
-/// 每次 oauth_start/oauth_cancel 递增；旧 worker 发现自己不是最新代次就静默退出，
+/// 每次 oauth_start 递增；旧 worker 发现自己不是最新代次就静默退出，
 /// 避免“取消后又开始”被上一轮轮询回写 ready/failed。
+/// oauth_cancel（关闭对话框）**不**递增：取消只是收起 UI，浏览器里的登录完成后照常入库。
 pub(crate) static OAUTH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn set_oauth(v: Value) {
@@ -46,15 +47,59 @@ pub(crate) fn generate_poll_token() -> String {
         .collect()
 }
 
+/// 桌面端回跳 URL（纯函数）：与 4.0.0 客户端 `fp()`/`buildDesktopOAuthRedirectUriFromEnv`
+/// 逐参对齐——登录页 + `redirect=zcode://oauth/callback` + `app_version`；
+/// zai 家族追加 `provider` 参数（4.0.0 客户端 `t===no` 分支），bigmodel 不加。
+/// 服务端拼接重定向时无条件下 &，裸回调值（无 query）会被拼坏成 /callback/xxx&state=... → 404。
+pub(crate) fn build_desktop_redirect(provider: &str, app_version: &str) -> String {
+    let mut url = format!(
+        "https://zcode.z.ai/app/oauth/login?redirect=zcode://oauth/callback&app_version={}",
+        app_version
+    );
+    if provider == "zai" {
+        url.push_str("&provider=zai");
+    }
+    url
+}
+
 // 用系统 Shell 处理协议分发（等价于 Win+R 打开 URL），不经任何命令行解析，URL 里的 & % ? 都安全
 pub(crate) fn open_in_browser(url: &str) {
     platform::open_in_browser(url)
 }
 
+/// ready 轮询载荷校验（纯函数）：镜像 4.0.0 客户端 `if(!v||!g||!k)throw`——
+/// zcodejwttoken / access_token / user_id 缺一不可，否则服务端流程异常，绝不静默入库。
+pub(crate) fn validate_ready_payload(pd: &Value, provider: &str) -> Result<(), String> {
+    let empty = |s: &Value, keys: &[&str]| -> bool {
+        keys.iter().all(|k| {
+            s.get(*k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        })
+    };
+    let pdata = pd.get(provider).cloned().unwrap_or(json!({}));
+    if empty(pd, &["token"]) {
+        return Err("登录响应缺少 zcodejwttoken（服务端流程异常），请重试".into());
+    }
+    if empty(&pdata, &["access_token", "accessToken"]) {
+        return Err(format!(
+            "登录响应缺少 {provider} access_token（服务端流程异常），请重试"
+        ));
+    }
+    let user = pd.get("user").cloned().unwrap_or(json!({}));
+    if empty(&user, &["user_id"]) {
+        return Err("登录响应缺少 user_id（服务端流程异常），请重试".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn oauth_worker(provider: String, poll_token: String, gen: u64) {
     let client = reqwest::blocking::Client::new();
     let fail = |msg: String| {
-        // 失败态保留 authorize_url，用户可直接重开登录页而不是从头再来
+        // 失败态保留 authorize_url，用户可直接重开登录页而不是从头再来；
+        // 落一条审计（不含任何敏感字段），失败不再无迹可寻
         let url = get_oauth()
             .and_then(|s| {
                 s.get("authorize_url")
@@ -65,6 +110,11 @@ pub(crate) fn oauth_worker(provider: String, poll_token: String, gen: u64) {
         set_oauth_if(
             gen,
             json!({"status":"failed","error":msg,"authorize_url":url}),
+        );
+        audit_log(
+            "oauth_fail",
+            None,
+            json!({"provider": provider, "error": msg}),
         );
     };
     // init
@@ -98,14 +148,11 @@ pub(crate) fn oauth_worker(provider: String, poll_token: String, gen: u64) {
         .unwrap_or("")
         .to_string();
     // 官方桌面端会用带 ? 的登录页 URL 覆盖回调参数（见 asar 内 startOAuthWithPolling）：
-    //   zai      → 覆盖 redirect_uri 参数
+    //   zai      → 覆盖 redirect_uri 参数（4.0.0 起回跳 URL 追加 provider=zai）
     //   bigmodel → 覆盖 redirect 参数
     // 服务端拼接重定向时无条件下 &，裸回调值（无 query）会被拼坏成 /callback/xxx&state=... → 404。
     let authorize_url = {
-        let desktop_redirect = format!(
-            "https://zcode.z.ai/app/oauth/login?redirect=zcode://oauth/callback&app_version={}",
-            client_app_version()
-        );
+        let desktop_redirect = build_desktop_redirect(&provider, &client_app_version());
         let param = if provider == "bigmodel" {
             "redirect"
         } else {
@@ -146,14 +193,19 @@ pub(crate) fn oauth_worker(provider: String, poll_token: String, gen: u64) {
         .unwrap_or(2)
         .clamp(1, 10);
     let expires = d.get("expires_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let deadline = if expires > 0.0 { expires } else { 600.0 };
 
     if !oauth_alive(gen) {
         return;
     }
-    set_oauth(json!({"status":"pending","provider": provider, "authorize_url": authorize_url}));
+    set_oauth(
+        json!({"status":"pending","provider": provider, "authorize_url": authorize_url,
+               "expires_at": deadline}),
+    );
     platform::open_in_browser(&authorize_url);
 
-    let deadline = if expires > 0.0 { expires } else { 600.0 };
+    // 连续轮询失败计数：网络/代理异常时不该无限静默自旋（用户看到的永远是「等待登录」）
+    let mut poll_errs: u32 = 0;
     loop {
         if !oauth_alive(gen) {
             return;
@@ -175,12 +227,25 @@ pub(crate) fn oauth_worker(provider: String, poll_token: String, gen: u64) {
             .send();
         let poll = match poll {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(_) => {
+                poll_errs += 1;
+                if poll_errs >= 10 {
+                    return fail("登录状态查询连续失败（网络或代理异常）".into());
+                }
+                continue;
+            }
         };
         let pj: Value = match poll.json() {
             Ok(j) => j,
-            Err(_) => continue,
+            Err(_) => {
+                poll_errs += 1;
+                if poll_errs >= 10 {
+                    return fail("登录状态查询连续失败（响应不可解析，网络或代理异常）".into());
+                }
+                continue;
+            }
         };
+        poll_errs = 0;
         let pd = pj.get("data").cloned().unwrap_or(json!({}));
         let status = pd
             .get("status")
@@ -194,6 +259,11 @@ pub(crate) fn oauth_worker(provider: String, poll_token: String, gen: u64) {
         }
         if !oauth_alive(gen) {
             return;
+        }
+        // ready 载荷校验（与 4.0.0 客户端一致：token/access_token/user_id 缺一不可）——
+        // 绝不静默落盘一份空凭据存档
+        if let Err(msg) = validate_ready_payload(&pd, &provider) {
+            return fail(msg);
         }
         let user = pd.get("user").cloned().unwrap_or(json!({}));
         // 官方 CLI 轮询响应：zai → data.zai.access_token；bigmodel → data.bigmodel.access_token(+refresh_token)
@@ -382,8 +452,17 @@ pub(crate) fn oauth_start(provider: Option<String>) -> serde_json::Value {
 
 #[tauri::command]
 pub(crate) fn oauth_cancel() -> serde_json::Value {
-    OAUTH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    set_oauth(json!({"status": "idle"}));
+    // 仅「关闭对话框」，不杀 worker：用户关闭弹窗后仍可在浏览器完成登录，
+    // 完成后照常入库（11-29 用户实测：先关弹窗再登录 = 永远丢失，且无任何痕迹）。
+    // 真正要作废旧 worker 时由下一次 oauth_start 的 gen++ 完成。
+    let url = get_oauth()
+        .and_then(|s| {
+            s.get("authorize_url")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    set_oauth(json!({"status": "dismissed", "authorize_url": url}));
     json!({"ok": true})
 }
 
@@ -417,4 +496,57 @@ pub(crate) fn oauth_open() -> serde_json::Value {
         }
     }
     json!({"ok": false, "error": "no pending oauth"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_redirect_matches_client_4_0_shape() {
+        // zai：4.0.0 客户端在回跳 URL 追加 provider=zai
+        let zai = build_desktop_redirect("zai", "4.0.0");
+        assert!(zai.starts_with("https://zcode.z.ai/app/oauth/login?"));
+        assert!(zai.contains("redirect=zcode://oauth/callback"));
+        assert!(zai.contains("app_version=4.0.0"));
+        assert!(zai.contains("provider=zai"));
+        // bigmodel：客户端不加 provider（且参数名走 redirect）
+        let bm = build_desktop_redirect("bigmodel", "4.0.0");
+        assert!(bm.contains("redirect=zcode://oauth/callback"));
+        assert!(bm.contains("app_version=4.0.0"));
+        assert!(!bm.contains("provider="));
+    }
+
+    #[test]
+    fn ready_payload_requires_token_access_and_user() {
+        let ok = json!({
+            "token": "jwt",
+            "zai": {"access_token": "at"},
+            "user": {"user_id": "u1"}
+        });
+        assert!(validate_ready_payload(&ok, "zai").is_ok());
+        // accessToken 驼峰形态也可接受（与客户端一致）
+        let camel = json!({
+            "token": "jwt",
+            "zai": {"accessToken": "at"},
+            "user": {"user_id": "u1"}
+        });
+        assert!(validate_ready_payload(&camel, "zai").is_ok());
+        // 缺 token / access_token / user_id 各自都要显式报错，绝不静默入库
+        let no_token = json!({"zai": {"access_token": "at"}, "user": {"user_id": "u1"}});
+        assert!(validate_ready_payload(&no_token, "zai")
+            .err()
+            .unwrap()
+            .contains("zcodejwttoken"));
+        let no_access = json!({"token": "jwt", "user": {"user_id": "u1"}});
+        assert!(validate_ready_payload(&no_access, "zai")
+            .err()
+            .unwrap()
+            .contains("access_token"));
+        let no_user = json!({"token": "jwt", "zai": {"access_token": "at"}});
+        assert!(validate_ready_payload(&no_user, "zai")
+            .err()
+            .unwrap()
+            .contains("user_id"));
+    }
 }
