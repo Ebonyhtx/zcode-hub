@@ -54,8 +54,8 @@ var I18N = {
     switching: "切换中…", open_client: "打开 ZCode", restart_client: "重启 ZCode 以同步名称", hot_notice: "已热切换为「{name}」。客户端左下角账号名来自本地缓存，需重启 ZCode 才会更新。",
     add_title: "添加账号", add_sub: "选择账号类型，在浏览器完成官方登录后自动存入账号库。",
     zai_name: "Z.AI 账号", zai_desc: "chat.z.ai · Start Plan / Coding Plan", bm_name: "BigModel 账号", bm_desc: "bigmodel.cn · 智谱个人 / 团队套餐",
-    opening: "正在打开 {p} 官方登录页…", oauth_pending: "等待浏览器完成登录…", oauth_already: "已有登录流程进行中，已为你继续。", oauth_ready: "登录成功：{l}", oauth_fail: "登录失败：{e}",
-    oauth_timeout: "登录等待超时，请重试。", oauth_countdown: "剩余 {t}", reopen: "重新打开登录页", copy_link: "复制链接", copied: "链接已复制", copy_fail: "复制失败，请手动打开登录页",
+    opening: "正在打开 {p} 官方登录页…", oauth_pending: "等待浏览器完成登录…（若出现「同意授权」请点击）", oauth_already: "已有登录流程进行中，已为你继续。", oauth_ready: "登录成功：{l}", oauth_fail: "登录失败：{e}",
+    oauth_timeout: "登录等待超时。请重试，并注意浏览器里的登录与「同意授权」步骤要在倒计时内完成。", oauth_countdown: "剩余 {t}", reopen: "重新打开登录页", copy_link: "复制链接", copied: "链接已复制", copy_fail: "复制失败，请手动打开登录页",
     retry_signin: "重新登录", cancel: "取消",
     cfg_title: "设置 / 关于", about: "关于", about_line: " · 非官方多账号管理工具", check_upd: "检查更新", repo: "GitHub 仓库",
     zcode_sec: "ZCode", client_path: "客户端路径", path_ph: "C:\\Program Files\\ZCode\\ZCode.exe", path_hint: "留空 = 自动探测；也可以点右侧文件夹图标选择 ZCode.exe", browse: "选择文件", save: "保存",
@@ -134,8 +134,8 @@ var I18N = {
     switching: "Switching…", open_client: "Open ZCode", restart_client: "Restart ZCode to sync name", hot_notice: "Hot-switched to \"{name}\". The bottom-left name comes from ZCode's cache and updates only after a restart.",
     add_title: "Add account", add_sub: "Pick a provider; finish the official login in your browser and it is saved automatically.",
     zai_name: "Z.AI account", zai_desc: "chat.z.ai · Start Plan / Coding Plan", bm_name: "BigModel account", bm_desc: "bigmodel.cn · Zhipu individual / team plans",
-    opening: "Opening {p} official login…", oauth_pending: "Waiting for the browser to finish signing in…", oauth_already: "A sign-in is already in progress — continuing it.", oauth_ready: "Signed in: {l}", oauth_fail: "Sign-in failed: {e}",
-    oauth_timeout: "Sign-in timed out. Please retry.", oauth_countdown: "{t} left", reopen: "Reopen login page", copy_link: "Copy link", copied: "Link copied", copy_fail: "Copy failed — open the login page manually",
+    opening: "Opening {p} official login…", oauth_pending: "Waiting for the browser to finish signing in… (click Approve if an authorization prompt appears)", oauth_already: "A sign-in is already in progress — continuing it.", oauth_ready: "Signed in: {l}", oauth_fail: "Sign-in failed: {e}",
+    oauth_timeout: "Sign-in timed out. Please retry — make sure to finish both the browser login and the approval step within the countdown.", oauth_countdown: "{t} left", reopen: "Reopen login page", copy_link: "Copy link", copied: "Link copied", copy_fail: "Copy failed — open the login page manually",
     retry_signin: "Try again", cancel: "Cancel",
     cfg_title: "Settings / About", about: "About", about_line: " · unofficial multi-account manager", check_upd: "Check updates", repo: "GitHub repo",
     zcode_sec: "ZCode", client_path: "Client path", path_ph: "C:\\Program Files\\ZCode\\ZCode.exe", path_hint: "Empty = auto-detect; or use the folder icon to choose ZCode.exe", browse: "Choose file", save: "Save",
@@ -1475,7 +1475,8 @@ function pollOauth() {
         el("oauthCopy").hidden = !s.authorize_url;
         el("oauthRetry").hidden = true;
         var started = s.started_at ? new Date(s.started_at).getTime() : Date.now();
-        var left = Math.max(0, 600 - Math.floor((Date.now() - started) / 1000));
+        var left = s.expires_at ? Math.max(0, Math.floor(s.expires_at - Date.now() / 1000))
+                                : Math.max(0, 600 - Math.floor((Date.now() - started) / 1000));
         el("oauthCountdown").textContent = left > 0 ? t("oauth_countdown", {t: Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0")}) : "";
       } else if (s.status === "ready") {
         S.oauthActive = false;

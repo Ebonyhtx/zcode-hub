@@ -66,6 +66,16 @@ touch 请求只带递增的 `seq` 查询参数（语言走 `X-Client-Language` �
 检测账号全集 = 账号库 + **未入库的当前登录**（token 指纹不命中任何存档时补 `__current__`，
 否则伪卡片永远显示「未检测」）。
 
+**OAuth 添加账号的完成链与失败面**（2026-11-29 逐段实测，`cli/init`/`cli/poll` 契约未变）：
+authorize 的 redirect_uri 被改写为登录页 URL（`zcode://oauth/callback` 裸值会被服务端
+`&` 拼接拼坏 → 404），zai 追加 `provider=zai`（4.0.0 客户端 `fp()` 同参）。登录完成后
+登录页自身 GET `/api/v1/oauth/cli/callback/{provider}?code=&state=` 完成服务端流程
+（`pollingBridgeEnabled = app_version>3.9.1 && code/state 齐全`），Hub 的 poll 才会
+ready。已知的静默丢失面：关闭添加弹窗曾直接取消 worker（登录完成也不入库）——现改为
+「取消 = 仅收起 UI」，worker 活到服务端截止；ready 载荷按 4.0.0 客户端校验
+（token/access_token/user_id 缺一即报错，绝不静默落盘空凭据）；连续 10 次轮询失败显式报错；
+终态失败落 `oauth_fail` 审计。
+
 ### 4. 安全边界（2026-11-02 用户拍板调整，见 CHANGELOG v1.7.0）
 - **允许**：以用户本人账号上报 `app_launch` / `app_daily_active` 活动事件（与官方客户端启动行为一致，用于检测解锁；每账号 30 分钟节流；领取重试共用同一节流表）
 - **允许**：人工完成阿里云验证码后一键领取——验证码页为本地回环 + 系统浏览器（不破坏应用 CSP），验证参数仅在本机传递，令牌不离开本机。
@@ -126,7 +136,7 @@ touch 请求只带递增的 `seq` 查询参数（语言走 `X-Client-Language` �
 
 ## 测试策略
 
-- **Rust 单测**（各模块底部的 `mod tests`，共 107 个）：
+- **Rust 单测**（各模块底部的 `mod tests`，共 109 个）：
   加密往返与布局守护、畸形 IV 拒绝、路径穿越、JWT 过期、marketing/preview 解析、原子写入、
   字段合并与 carry-over、按账号键清理、版本关系判定、存档陈旧判定、热切换验证回路、历史追加/裁剪、审计轮转、崩溃日志轮转与路径脱敏、
   备份完整性校验与恢复目标解析、验证码回环、KDF —— 纯函数优先，不碰真实凭据
